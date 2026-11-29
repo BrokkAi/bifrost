@@ -20,9 +20,13 @@ jobs:
     # plus the full test run needs about 115 minutes. Both v0.15.4 projections
     # (runs 44683962047 and 44758949692) were cancelled at 150 minutes on slow
     # hosted runners: the compile took 45 minutes instead of 30 and 14685 lib
-    # tests ran over 90 minutes instead of 66 (#15127). Splitting the job is
-    # the lasting fix; this cap only absorbs hosted-runner variance.
-    timeout-minutes: 240
+    # tests ran over 90 minutes instead of 66 (#15127). Both v0.15.5
+    # projections (runs 45982361008 and 46060689866) were cancelled at 240
+    # minutes: a 44-minute cold compile, then 16063 of 16707 lib tests in
+    # three hours with none failing. 360 minutes is the hosted-runner maximum,
+    # so splitting the job is now required, not optional; this cap only
+    # carries v0.15.5 until then.
+    timeout-minutes: 360
     # One compiler job. The brokk-bifrost-analysis lib and its lib-test
     # harness each peak near 12 GB (max RSS 12.1-12.2 GB in public runs
     # 39188363767 and 39216334491) on a 16 GiB runner. On a cold cache the
